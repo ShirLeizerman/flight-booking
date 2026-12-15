@@ -202,8 +202,8 @@ func TestOrder_SeatChangeRefreshesTimerWhenEnabled(t *testing.T) {
 	require.WithinDuration(t, start.Add(10*time.Minute+hold15), releasedAt, 0, "seats are released exactly when the refreshed timer ends")
 }
 
-// With HOLD_REFRESH_ON_CHANGE=true, refreshing every 14 minutes keeps the
-// seats only until first hold + 1 hour, then they are released no matter what.
+// Refreshing every 14 minutes (by adding a seat, then removing it again) keeps
+// the seats only until first hold + 1 hour, then they are released no matter what.
 func TestOrder_RefreshCannotHoldSeatsPastTheHourLimit(t *testing.T) {
 	env := newOrderEnv()
 	mockSeatsAndMoney(env, "ReleaseSeats")
@@ -215,10 +215,14 @@ func TestOrder_RefreshCannotHoldSeatsPastTheHourLimit(t *testing.T) {
 		firstHold = env.Now()
 		sendUpdate(env, UpdateSeats, "s0", seatsReq("1A"))
 	}, time.Second)
-	for i := 1; i <= 5; i++ { // refreshes at 14, 28, 42, 56 and 70 minutes
+	for i := 1; i <= 5; i++ { // real changes at 14, 28, 42, 56 and 70 minutes: add 1B, remove it, ...
 		i := i
+		seats := seatsReq("1A", "1B")
+		if i%2 == 0 {
+			seats = seatsReq("1A")
+		}
 		env.RegisterDelayedCallback(func() {
-			sendUpdate(env, UpdateSeats, fmt.Sprintf("s%d", i), seatsReq("1A"))
+			sendUpdate(env, UpdateSeats, fmt.Sprintf("s%d", i), seats)
 		}, time.Second+time.Duration(i)*14*time.Minute)
 	}
 	env.RegisterDelayedCallback(func() { // after the 56-min refresh was applied

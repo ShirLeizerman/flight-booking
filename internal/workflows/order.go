@@ -568,6 +568,17 @@ func (o *order) handleUpdateSeats(ctx workflow.Context, req domain.UpdateSeatsRe
 	if err != nil {
 		return domain.OrderView{}, err
 	}
+	// The timer refreshes on a CHANGE. Sending the seats the order already
+	// holds (in any spelling: they are normalized) changes nothing, so it
+	// starts no new countdown. If the order is sure of its seats, it is a
+	// plain repeat and the flight is not even asked; if an earlier answer was
+	// lost, the flight is asked (to settle it), but the deadline is kept.
+	if o.status == domain.StatusSeatsHeld && slices.Equal(seats, o.seats()) {
+		if !o.holdUncertain {
+			return o.view(), nil
+		}
+		return o.changeSeats(ctx, now, seats, o.expiresAt)
+	}
 	return o.changeSeats(ctx, now, seats, o.nextExpiry(now))
 }
 

@@ -32,6 +32,7 @@ type flightSim struct {
 	neverArrives func(domain.HoldSeatsRequest) bool
 	syncDown     bool // SyncHolds goes unanswered (the flight is unreachable)
 
+	holds    []domain.HoldSeatsRequest // every hold received, in order
 	syncs    int
 	confirms []domain.ConfirmSeatsRequest
 	releases int
@@ -47,6 +48,7 @@ func (f *flightSim) hold(_ context.Context, r domain.HoldSeatsRequest) (domain.O
 	if f.neverArrives != nil && f.neverArrives(r) {
 		return domain.OrderHolds{}, errNoAnswer
 	}
+	f.holds = append(f.holds, r) // only holds that reached the flight
 	seats := slices.Sorted(slices.Values(r.Seats))
 	if !slices.Equal(seats, f.held) {
 		if r.ExpectedGeneration != f.gen {

@@ -187,3 +187,54 @@ func TestSingleOwner_StaleConfirmIsNeverBookedOrCharged(t *testing.T) {
 		}
 	}
 }
+
+// The timer refreshes on a change. Sending the seats the order already holds
+// (in another spelling) is not one: no new countdown, and the flight is not
+// asked. A real change afterwards still restarts the countdown.
+func TestSingleOwner_SameSeatsDoNotRestartTheCountdown(t *testing.T) {
+	env := newOrderEnv()
+	sim := &flightSim{}
+	orderWithSim(env, sim)
+	var first, same, change *updateResult
+	var start time.Time
+	env.RegisterDelayedCallback(func() {
+		start = env.Now()
+		first = sendUpdate(env, UpdateSeats, "s1", seatsReq("1A"))
+	}, time.Second)
+	env.RegisterDelayedCallback(func() { same = sendUpdate(env, UpdateSeats, "s2", seatsReq(" 1a ")) }, 10*time.Minute)
+	env.RegisterDelayedCallback(func() { change = sendUpdate(env, UpdateSeats, "s3", seatsReq("2A")) }, 11*time.Minute)
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 12*time.Minute)
+	env.ExecuteWorkflow(OrderWorkflow, orderInput())
+
+	require.NoError(t, same.err, "a harmless repeat, not an error")
+	firstEnd := *first.value.(domain.OrderView).ExpiresAt
+	require.True(t, firstEnd.Equal(*same.value.(domain.OrderView).ExpiresAt), "the same seats keep the deadline")
+	require.Equal(t, []string{"1A"}, same.value.(domain.OrderView).Legs[0].Seats)
+	require.NoError(t, change.err)
+	require.True(t, start.Add(-time.Second+11*time.Minute+hold15).Equal(*change.value.(domain.OrderView).ExpiresAt),
+		"a real change restarts the countdown")
+	require.Len(t, sim.holds, 2, "1A and 2A reached the flight; the repeat did not")
+}
+
+// The same seats while the order is unsure what the flight holds (an earlier
+// change got no answer and asking failed too): the flight is asked, which
+// settles it, but the deadline is kept.
+func TestSingleOwner_SameSeatsWhileUnsureAskTheFlightButKeepTheDeadline(t *testing.T) {
+	env := newOrderEnv()
+	sim := &flightSim{neverArrives: holdOf("2A"), syncDown: true}
+	orderWithSim(env, sim)
+	var first, lost, same *updateResult
+	env.RegisterDelayedCallback(func() { first = sendUpdate(env, UpdateSeats, "s1", seatsReq("1A")) }, time.Second)
+	env.RegisterDelayedCallback(func() { lost = sendUpdate(env, UpdateSeats, "s2", seatsReq("2A")) }, time.Minute)
+	env.RegisterDelayedCallback(func() { sim.setSyncDown(false) }, 3*time.Minute)
+	env.RegisterDelayedCallback(func() { same = sendUpdate(env, UpdateSeats, "s3", seatsReq("1A")) }, 5*time.Minute)
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 6*time.Minute)
+	env.ExecuteWorkflow(OrderWorkflow, orderInput())
+
+	require.Error(t, lost.err, "the change to 2A never arrived and could not be checked")
+	require.NoError(t, same.err)
+	require.Equal(t, []string{"1A"}, same.value.(domain.OrderView).Legs[0].Seats)
+	require.True(t, first.value.(domain.OrderView).ExpiresAt.Equal(*same.value.(domain.OrderView).ExpiresAt), "no new countdown")
+	require.Len(t, sim.holds, 2, "the flight was asked again about 1A")
+	require.True(t, sim.holds[1].Deadline.Equal(sim.holds[0].Deadline), "with the same backup expiry")
+}
