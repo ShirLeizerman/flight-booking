@@ -1,0 +1,15 @@
+bin/
+.temporal/
+.chaos/
+.secrets/
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+
+# OS, editor and local env files
+.DS_Store
+*.log
+.env
+.env.*
+.idea/
+.vscode/
