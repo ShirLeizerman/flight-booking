@@ -94,10 +94,15 @@ type order struct {
 	// flight again.
 	holdUncertain bool
 	// cleanupPending is the flight cleanup (ReleaseSeats or CancelBooking)
-	// that failed for good (a non-retryable error: a bug or a bad deploy, not
-	// an outage, which is retried). The order still ends as it would, says
-	// the seats WILL be released, and keeps retrying before it completes.
+	// that did not get done: the flight refused it for good (a bug or a bad
+	// deploy), or did not answer within cleanupWait (an outage, or a flight
+	// stuck on a bug). The order still ends as it would, says the seats WILL
+	// be released, and keeps retrying before it completes.
 	cleanupPending string
+	// cleanupRefused: the last failure was a refusal, so the next try waits
+	// (retrying at once would get the same answer). After a timeout, the next
+	// try starts at once and keeps retrying inside the activity.
+	cleanupRefused bool
 
 	// rev is the revision of what the user sees (domain.OrderView.Revision);
 	// published is the view it belongs to (without Revision).
@@ -881,32 +886,55 @@ const (
 	cleanupCancelBooking = "CancelBooking"
 )
 
-// CleanupPendingKey marks orders whose flight cleanup failed for good and is
+// CleanupPendingKey marks orders whose flight cleanup is not done yet and is
 // being retried, so operators can find them (OrderCleanupPending = true). It
 // must be registered on the Temporal server (the worker checks at startup).
+// Many marked orders on one flight point at that flight (stuck, or refusing).
 var CleanupPendingKey = temporal.NewSearchAttributeKeyBool("OrderCleanupPending")
 
-// cleanup asks the flight to release (or cancel) everything of this order. An
-// outage is retried until it works (foreverOptions). A non-retryable error
-// (the flight refused the request: a bug or a deploy mismatch, which retrying
-// at once will not fix) is not ignored: it is logged, the order is marked, and
-// finishCleanup retries it before the order completes.
+// cleanupWait bounds how long ending an order waits for the flight to release
+// its seats. It is below the API's 25 s request limit, so a user's cancel
+// always gets an answer, even from a flight that is stuck on a bug and will
+// not answer until a fix is deployed.
+const cleanupWait = 20 * time.Second
+
+// cleanup asks the flight to release (or cancel) everything of this order,
+// retrying for up to cleanupWait. If that is not enough (no answer: an outage
+// or a stuck flight) or the flight refuses (a non-retryable error: a bug or a
+// deploy mismatch), the failure is not ignored: it is logged, the order is
+// marked, and finishCleanup retries it before the order completes.
 func (o *order) cleanup(ctx workflow.Context, name string) {
-	err := o.runCleanup(ctx, name)
+	err := o.runCleanup(ctx, name, workflow.ActivityOptions{
+		StartToCloseTimeout:    5 * time.Second,
+		ScheduleToCloseTimeout: cleanupWait,
+		RetryPolicy:            &temporal.RetryPolicy{InitialInterval: time.Second, MaximumInterval: 5 * time.Second},
+	})
 	if err == nil {
 		return
 	}
 	if o.cleanupPending != cleanupCancelBooking {
 		o.cleanupPending = name
 	}
-	workflow.GetLogger(ctx).Error("flight cleanup failed; seats may still be held or booked, will retry",
-		"orderId", o.in.OrderID, "flightId", o.in.Flight.ID, "activity", name, "error", err)
+	o.cleanupRefused = isRefusal(err)
+	msg := "flight refused the cleanup; seats may still be held or booked, will retry"
+	if !o.cleanupRefused {
+		msg = "flight did not answer the cleanup in time (outage or stuck flight); seats may still be held or booked, will keep retrying"
+	}
+	workflow.GetLogger(ctx).Error(msg, "orderId", o.in.OrderID, "flightId", o.in.Flight.ID, "activity", name, "error", err)
 	o.markCleanupPending(ctx, true)
 }
 
-func (o *order) runCleanup(ctx workflow.Context, name string) error {
+// isRefusal: the flight answered no (non-retryable). Anything else (a
+// timeout, or the last of several "no answer" errors when time ran out) means
+// the flight did not answer.
+func isRefusal(err error) bool {
+	var appErr *temporal.ApplicationError
+	return errors.As(err, &appErr) && appErr.NonRetryable()
+}
+
+func (o *order) runCleanup(ctx workflow.Context, name string, opts workflow.ActivityOptions) error {
 	dctx, _ := workflow.NewDisconnectedContext(ctx)
-	actx := workflow.WithActivityOptions(dctx, foreverOptions(5*time.Second))
+	actx := workflow.WithActivityOptions(dctx, opts)
 	req := domain.ReleaseSeatsRequest{FlightID: o.in.Flight.ID, OrderID: o.in.OrderID}
 	if name == cleanupCancelBooking {
 		return workflow.ExecuteActivity(actx, a.CancelBooking, req).Get(actx, nil)
@@ -920,26 +948,34 @@ func (o *order) markCleanupPending(ctx workflow.Context, pending bool) {
 	}
 }
 
-// Retry delays for a cleanup that failed for good: from 5 minutes, doubling,
-// up to an hour, so an order stuck for days adds little history.
+// Retry delays after the flight refused a cleanup: from 5 minutes, doubling,
+// up to an hour, so an order stuck for days adds little history. (A flight
+// that does not answer is retried inside one activity, which adds none.)
 const (
 	cleanupRetryFirst = 5 * time.Minute
 	cleanupRetryMax   = time.Hour
 )
 
 // finishCleanup runs after the order has ended: it retries a failed cleanup
-// until the flight accepts it (typically once a fix is deployed). Seats that
-// were only held are also freed by the flight's backup expiry meanwhile;
+// until the flight does it (when the outage ends, or once a fix is deployed).
+// Each try retries a flight that does not answer for as long as it takes
+// (foreverOptions); only a refusal ends a try, and the next one waits. Held
+// seats are also freed by the flight's backup expiry, once the flight runs;
 // booked seats have none, so this is what frees them.
 func (o *order) finishCleanup(ctx workflow.Context) {
 	delay := cleanupRetryFirst
 	for o.cleanupPending != "" {
-		_ = workflow.Sleep(ctx, delay)
-		name := o.cleanupPending
-		if err := o.runCleanup(ctx, name); err != nil {
-			workflow.GetLogger(ctx).Error("flight cleanup still failing", "orderId", o.in.OrderID,
-				"flightId", o.in.Flight.ID, "activity", name, "error", err, "nextTryIn", min(2*delay, cleanupRetryMax))
+		if o.cleanupRefused {
+			_ = workflow.Sleep(ctx, delay)
 			delay = min(2*delay, cleanupRetryMax)
+		}
+		name := o.cleanupPending
+		if err := o.runCleanup(ctx, name, foreverOptions(5*time.Second)); err != nil {
+			// foreverOptions retries a silent flight without limit, so this is
+			// normally a refusal; whatever it is, the next try follows the same rule.
+			o.cleanupRefused = isRefusal(err)
+			workflow.GetLogger(ctx).Error("flight cleanup still not done", "orderId", o.in.OrderID,
+				"flightId", o.in.Flight.ID, "activity", name, "error", err, "refused", o.cleanupRefused)
 			continue
 		}
 		workflow.GetLogger(ctx).Info("flight cleanup done after earlier failures", "orderId", o.in.OrderID, "activity", name)

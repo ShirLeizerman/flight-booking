@@ -2,6 +2,7 @@ package workflows
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -15,11 +16,13 @@ import (
 )
 
 // brokenFlight answers a cleanup activity with a non-retryable refusal (as a
-// bug or a deploy mismatch would) until fixed() says the fix is deployed.
+// bug or a deploy mismatch would), or with no answer at all if silent (an
+// outage, or a flight stuck on a bug), until fixed() says it works again.
 type brokenFlight struct {
 	mu     sync.Mutex
 	calls  []time.Time
 	fixed  func(now time.Time) bool
+	silent bool
 	now    func() time.Time
 	marked []bool // every OrderCleanupPending value the order set
 }
@@ -31,6 +34,9 @@ func (b *brokenFlight) cleanup(_ context.Context, _ domain.ReleaseSeatsRequest) 
 	b.calls = append(b.calls, now)
 	if b.fixed(now) {
 		return nil
+	}
+	if b.silent {
+		return errors.New("flight did not answer") // what a timed-out update looks like: retryable
 	}
 	return temporal.NewNonRetryableApplicationError("order id and matching flight id are required", domain.ErrInvalidRequest, nil)
 }
@@ -165,5 +171,54 @@ func TestCleanup_NoMarkWhenTheReleaseWorks(t *testing.T) {
 
 	require.Equal(t, "Your order was cancelled. The seats were released and you were not charged.", finalOrder(t, env).Message)
 	require.Len(t, b.calls, 1)
+	require.Empty(t, b.marked)
+}
+
+// The flight is stuck (a bug in its code: it answers nothing until a fix is
+// deployed, 2 hours later). The user's cancel still gets an answer within
+// cleanupWait, below the API's 25 s limit: CANCELLED, the seats "will be
+// released". The order is marked, keeps retrying without adding history, and
+// completes soon after the flight works again.
+func TestCleanup_StuckFlightDoesNotHoldTheUserOrTheOrderHostage(t *testing.T) {
+	env := newOrderEnv()
+	start := env.Now()
+	fixAt := start.Add(time.Minute + 2*time.Hour)
+	b := withBrokenCleanup(env, cleanupRelease, func(now time.Time) bool { return !now.Before(fixAt) })
+	b.silent = true
+	var cancel *updateResult
+	env.RegisterDelayedCallback(func() { sendUpdate(env, UpdateSeats, "s1", seatsReq("1A")) }, time.Second)
+	env.RegisterDelayedCallback(func() { cancel = sendUpdate(env, CancelOrder, "c1") }, time.Minute)
+	env.RegisterDelayedCallback(func() {
+		require.True(t, cancel.done, "the cancel was answered within the API's 25 s")
+		v := orderStatus(t, env)
+		require.Equal(t, domain.StatusCancelled, v.Status)
+		require.Equal(t, "Your order was cancelled. The seats will be released and you were not charged.", v.Message)
+	}, time.Minute+25*time.Second)
+	env.ExecuteWorkflow(OrderWorkflow, orderInput())
+
+	require.NoError(t, cancel.err)
+	require.Equal(t, domain.StatusCancelled, cancel.value.(domain.OrderView).Status)
+	final := finalOrder(t, env)
+	require.Equal(t, "Your order was cancelled. The seats were released and you were not charged.", final.Message)
+	last := b.calls[len(b.calls)-1]
+	require.False(t, last.Before(fixAt))
+	require.Less(t, last.Sub(fixAt), time.Minute, "done within a retry interval of the fix")
+	require.Equal(t, []bool{true, false}, b.marked)
+}
+
+// A short blip (10 s) is not an outage: the cancel waits it out and the seats
+// are released before it answers. No mark, no background retry.
+func TestCleanup_ShortBlipIsWaitedOut(t *testing.T) {
+	env := newOrderEnv()
+	start := env.Now()
+	b := withBrokenCleanup(env, cleanupRelease, func(now time.Time) bool { return !now.Before(start.Add(time.Minute + 10*time.Second)) })
+	b.silent = true
+	var cancel *updateResult
+	env.RegisterDelayedCallback(func() { sendUpdate(env, UpdateSeats, "s1", seatsReq("1A")) }, time.Second)
+	env.RegisterDelayedCallback(func() { cancel = sendUpdate(env, CancelOrder, "c1") }, time.Minute)
+	env.ExecuteWorkflow(OrderWorkflow, orderInput())
+
+	require.NoError(t, cancel.err)
+	require.Equal(t, "Your order was cancelled. The seats were released and you were not charged.", cancel.value.(domain.OrderView).Message)
 	require.Empty(t, b.marked)
 }
