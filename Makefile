@@ -51,7 +51,7 @@ web/node_modules/.package-lock.json: web/package-lock.json
 web: web/node_modules/.package-lock.json ## React dev server on :5173 (proxies /api to :8080)
 	cd web && npm run dev
 
-build: web/node_modules/.package-lock.json ## Build both Go binaries and the web app
+build: web/node_modules/.package-lock.json ## Build the Go binaries (server, worker, ops) and the web app
 	go build -o bin/server ./cmd/server
 	go build -o bin/worker ./cmd/worker
 	go build -o bin/ops ./cmd/ops

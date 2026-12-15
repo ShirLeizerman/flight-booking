@@ -43,7 +43,7 @@ Grace = MaxAttempts × AttemptTimeout          3 × 10s = 30s
 
 `RecoveryBudget` covers **one** worker crash. `make chaos` measured it: with the worker
 killed (`kill -9`) during attempt 1 and restarted after 3 s, the order was confirmed
-**12.9 s** after the kill (14.9 s before attempts heartbeated); with a 15 s outage, **20.5 s**, both well inside 66 s.
+**about 13 s** after the kill (12.9 s and 13.0 s in two runs; 14.9 s before attempts heartbeated); with a 15 s outage, **20.5 s**, both well inside 66 s.
 A crash inside an attempt costs one of the 3 tries. Temporal notices it when the heartbeats stop
 (2 s heartbeat timeout, `TIMEOUT_TYPE_HEARTBEAT` in the history) instead of waiting out the 10 s attempt
 timeout. Up to ~5 s more go to moving the workflow off the dead worker's sticky task queue.
