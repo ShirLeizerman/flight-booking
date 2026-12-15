@@ -119,7 +119,7 @@ func start(t *testing.T) *system {
 	quiet := tlog.NewStructuredLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	srv, err := testsuite.StartDevServer(ctx, testsuite.DevServerOptions{
 		ExistingPath:  bin,
-		ExtraArgs:     []string{"--search-attribute", "OrderCleanupPending=Bool"},
+		ExtraArgs:     []string{"--search-attribute", "OrderCleanupPending=Bool", "--search-attribute", "OrderRefundPending=Bool"},
 		ClientOptions: &client.Options{DataConverter: dc, FailureConverter: temporalx.NewFailureConverter(dc), Logger: quiet},
 		Stdout:        io.Discard,
 		Stderr:        io.Discard,

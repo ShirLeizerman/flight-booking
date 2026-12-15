@@ -13,6 +13,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 
 	"flightbooking/internal/activities"
@@ -76,9 +77,10 @@ func run(logger *slog.Logger) error {
 	return w.Run(worker.InterruptCh())
 }
 
-// checkSearchAttributes fails fast if the server lacks the search attribute
-// orders set when a flight cleanup fails for good: without it, that order's
-// workflow task would fail exactly when it most needs to be seen.
+// checkSearchAttributes fails fast if the server lacks the search attributes
+// orders set when a flight cleanup or a refund could not be done: without
+// them, that order's workflow task would fail exactly when it most needs to
+// be seen.
 func checkSearchAttributes(c client.Client, namespace string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -86,13 +88,15 @@ func checkSearchAttributes(c client.Client, namespace string) error {
 	if err != nil {
 		return fmt.Errorf("cannot list Temporal search attributes: %w", err)
 	}
-	name := workflows.CleanupPendingKey.GetName()
-	if resp.GetCustomAttributes()[name] != enumspb.INDEXED_VALUE_TYPE_BOOL {
-		// `make temporal` registers it on a new dev database; start-dev skips
-		// it on an existing one, which needs the command once.
-		return fmt.Errorf("search attribute %s (Bool) is not registered in namespace %q; register it once with: "+
-			"temporal operator search-attribute create --namespace %s --name %s --type Bool",
-			name, namespace, namespace, name)
+	for _, key := range []temporal.SearchAttributeKeyBool{workflows.CleanupPendingKey, workflows.RefundPendingKey} {
+		name := key.GetName()
+		if resp.GetCustomAttributes()[name] != enumspb.INDEXED_VALUE_TYPE_BOOL {
+			// `make temporal` registers it on a new dev database; start-dev
+			// skips it on an existing one, which needs the command once.
+			return fmt.Errorf("search attribute %s (Bool) is not registered in namespace %q; register it once with: "+
+				"temporal operator search-attribute create --namespace %s --name %s --type Bool",
+				name, namespace, namespace, name)
+		}
 	}
 	return nil
 }

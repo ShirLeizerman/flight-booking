@@ -103,6 +103,12 @@ type order struct {
 	// (retrying at once would get the same answer). After a timeout, the next
 	// try starts at once and keeps retrying inside the activity.
 	cleanupRefused bool
+	// refundPending: a refund the provider has not confirmed (it refused, or
+	// did not answer within refundWait). The order says the money WILL be
+	// refunded, and keeps retrying before it completes; refundRefused works
+	// like cleanupRefused.
+	refundPending bool
+	refundRefused bool
 
 	// rev is the revision of what the user sees (domain.OrderView.Revision);
 	// published is the view it belongs to (without Revision).
@@ -184,6 +190,7 @@ func OrderWorkflow(ctx workflow.Context, in OrderInput) (domain.OrderView, error
 	// until the flight has really let go of its seats (finishCleanup), and
 	// answers a repeated CancelOrder meanwhile.
 	dctx, _ := workflow.NewDisconnectedContext(ctx)
+	o.finishRefund(dctx)
 	o.finishCleanup(dctx)
 	_ = workflow.Await(dctx, func() bool { return workflow.AllHandlersFinished(dctx) })
 	logger.Info("order finished", "orderId", in.OrderID, "status", o.status)
@@ -411,11 +418,44 @@ func (o *order) chargeFailed(dctx workflow.Context, err error) paymentOutcome {
 
 // refund returns the money for this order's charge key, retried until the
 // provider confirms.
+// refund gives the charge back by its idempotency key, retrying for up to
+// refundWait, so a provider outage cannot keep the order in PAYING. If the
+// provider has not confirmed it by then (no answer, or a refusal), that is
+// not ignored: it is logged at error level, the order is marked
+// (OrderRefundPending), says the money WILL be refunded, and finishRefund
+// retries it before the order completes.
 func (o *order) refund(dctx workflow.Context) {
-	ref := workflow.WithActivityOptions(dctx, foreverOptions(10*time.Second))
-	_ = workflow.ExecuteActivity(ref, a.RefundPayment, o.chargeRequest()).Get(ref, nil)
 	o.chargeID = ""
+	err := o.runRefund(dctx, workflow.ActivityOptions{
+		StartToCloseTimeout:    10 * time.Second,
+		ScheduleToCloseTimeout: refundWait,
+		RetryPolicy:            &temporal.RetryPolicy{InitialInterval: time.Second, MaximumInterval: 5 * time.Second},
+	})
+	if err == nil {
+		return
+	}
+	o.refundPending, o.refundRefused = true, isRefusal(err)
+	workflow.GetLogger(dctx).Error("refund not confirmed by the payment provider; will keep retrying",
+		"orderId", o.in.OrderID, "refused", o.refundRefused, "error", err)
+	o.markPending(dctx, RefundPendingKey, true)
 }
+
+func (o *order) runRefund(ctx workflow.Context, opts workflow.ActivityOptions) error {
+	dctx, _ := workflow.NewDisconnectedContext(ctx)
+	actx := workflow.WithActivityOptions(dctx, opts)
+	return workflow.ExecuteActivity(actx, a.RefundPayment, o.chargeRequest()).Get(actx, nil)
+}
+
+// refundWait bounds how long a payment cycle waits for a refund. The charge
+// that is being refunded usually failed because the provider did not answer,
+// so the refund may not get an answer soon either: the order ends and the
+// refund is retried in the background (finishRefund).
+const refundWait = 20 * time.Second
+
+// RefundPendingKey marks orders with a refund the provider has not confirmed
+// yet, so operators can find them (OrderRefundPending = true). Like
+// CleanupPendingKey, it must be registered on the Temporal server.
+var RefundPendingKey = temporal.NewSearchAttributeKeyBool("OrderRefundPending")
 
 // chargeThenConfirm is the spec's original order, kept behind
 // PAYMENT_CONFIRM_BEFORE_CHARGE=false. If the seats are lost after charging,
@@ -921,7 +961,7 @@ func (o *order) cleanup(ctx workflow.Context, name string) {
 		msg = "flight did not answer the cleanup in time (outage or stuck flight); seats may still be held or booked, will keep retrying"
 	}
 	workflow.GetLogger(ctx).Error(msg, "orderId", o.in.OrderID, "flightId", o.in.Flight.ID, "activity", name, "error", err)
-	o.markCleanupPending(ctx, true)
+	o.markPending(ctx, CleanupPendingKey, true)
 }
 
 // isRefusal: the flight answered no (non-retryable). Anything else (a
@@ -942,10 +982,45 @@ func (o *order) runCleanup(ctx workflow.Context, name string, opts workflow.Acti
 	return workflow.ExecuteActivity(actx, a.ReleaseSeats, req).Get(actx, nil)
 }
 
-func (o *order) markCleanupPending(ctx workflow.Context, pending bool) {
-	if err := workflow.UpsertTypedSearchAttributes(ctx, CleanupPendingKey.ValueSet(pending)); err != nil {
-		workflow.GetLogger(ctx).Error("could not mark the order's cleanup state", "orderId", o.in.OrderID, "error", err)
+func (o *order) markPending(ctx workflow.Context, key temporal.SearchAttributeKeyBool, pending bool) {
+	if err := workflow.UpsertTypedSearchAttributes(ctx, key.ValueSet(pending)); err != nil {
+		workflow.GetLogger(ctx).Error("could not mark the order", "orderId", o.in.OrderID, "attribute", key.GetName(), "error", err)
 	}
+}
+
+// retryUntilDone retries work that did not get done while the order was
+// ending, until it is done. Each try retries an unanswered call for as long as
+// it takes (foreverOptions, no history growth); a refusal ends a try, and the
+// next one waits (cleanupRetryFirst, doubling up to cleanupRetryMax).
+func (o *order) retryUntilDone(ctx workflow.Context, what string, refused bool, try func(workflow.ActivityOptions) error) {
+	delay := cleanupRetryFirst
+	for {
+		if refused {
+			_ = workflow.Sleep(ctx, delay)
+			delay = min(2*delay, cleanupRetryMax)
+		}
+		err := try(foreverOptions(5 * time.Second))
+		if err == nil {
+			workflow.GetLogger(ctx).Info(what+" done after earlier failures", "orderId", o.in.OrderID)
+			return
+		}
+		// Normally a refusal (foreverOptions retries silence without limit);
+		// whatever it is, the next try follows the same rule.
+		refused = isRefusal(err)
+		workflow.GetLogger(ctx).Error(what+" still not done", "orderId", o.in.OrderID,
+			"flightId", o.in.Flight.ID, "refused", refused, "error", err)
+	}
+}
+
+// finishRefund runs after the order has ended (before finishCleanup: money
+// first): it retries an unconfirmed refund until the provider confirms it.
+func (o *order) finishRefund(ctx workflow.Context) {
+	if !o.refundPending {
+		return
+	}
+	o.retryUntilDone(ctx, "refund", o.refundRefused, func(opts workflow.ActivityOptions) error { return o.runRefund(ctx, opts) })
+	o.refundPending = false
+	o.markPending(ctx, RefundPendingKey, false)
 }
 
 // Retry delays after the flight refused a cleanup: from 5 minutes, doubling,
@@ -963,25 +1038,19 @@ const (
 // seats are also freed by the flight's backup expiry, once the flight runs;
 // booked seats have none, so this is what frees them.
 func (o *order) finishCleanup(ctx workflow.Context) {
-	delay := cleanupRetryFirst
-	for o.cleanupPending != "" {
-		if o.cleanupRefused {
-			_ = workflow.Sleep(ctx, delay)
-			delay = min(2*delay, cleanupRetryMax)
-		}
-		name := o.cleanupPending
-		if err := o.runCleanup(ctx, name, foreverOptions(5*time.Second)); err != nil {
-			// foreverOptions retries a silent flight without limit, so this is
-			// normally a refusal; whatever it is, the next try follows the same rule.
-			o.cleanupRefused = isRefusal(err)
-			workflow.GetLogger(ctx).Error("flight cleanup still not done", "orderId", o.in.OrderID,
-				"flightId", o.in.Flight.ID, "activity", name, "error", err, "refused", o.cleanupRefused)
-			continue
-		}
-		workflow.GetLogger(ctx).Info("flight cleanup done after earlier failures", "orderId", o.in.OrderID, "activity", name)
-		o.cleanupPending = ""
-		o.markCleanupPending(ctx, false)
+	if o.cleanupPending == "" {
+		return
 	}
+	for o.cleanupPending != "" {
+		name := o.cleanupPending
+		o.retryUntilDone(ctx, "flight cleanup "+name, o.cleanupRefused, func(opts workflow.ActivityOptions) error {
+			return o.runCleanup(ctx, name, opts)
+		})
+		if o.cleanupPending == name {
+			o.cleanupPending = ""
+		}
+	}
+	o.markPending(ctx, CleanupPendingKey, false)
 }
 
 // cancelEverything removes holds AND any booking of this order, then expires it.
@@ -1184,6 +1253,10 @@ func (o *order) snapshot() domain.OrderView {
 		// Every message about the cleanup says the seats "were released";
 		// until the flight has done it, they will be.
 		v.Message = strings.ReplaceAll(v.Message, "were released", "will be released")
+	}
+	if o.refundPending {
+		// Likewise "was/has been refunded", until the provider confirms it.
+		v.Message = strings.NewReplacer("was refunded", "will be refunded", "has been refunded", "will be refunded").Replace(v.Message)
 	}
 	if v.Legs == nil {
 		v.Legs = []domain.Leg{}
