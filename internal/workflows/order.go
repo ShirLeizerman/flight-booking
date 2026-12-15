@@ -577,9 +577,9 @@ func (o *order) handleUpdateSeats(ctx workflow.Context, req domain.UpdateSeatsRe
 		if !o.holdUncertain {
 			return o.view(), nil
 		}
-		return o.changeSeats(ctx, now, seats, o.expiresAt)
+		return o.changeSeats(ctx, seats, o.expiresAt)
 	}
-	return o.changeSeats(ctx, now, seats, o.nextExpiry(now))
+	return o.changeSeats(ctx, seats, o.nextExpiry(now))
 }
 
 // holdOptions: the user is waiting on a seat change, so it gives up after 20 s.
@@ -589,12 +589,9 @@ var holdOptions = workflow.ActivityOptions{
 	RetryPolicy:            &temporal.RetryPolicy{InitialInterval: 500 * time.Millisecond},
 }
 
-// seatsChanged records a seat change the flight has applied.
-func (o *order) seatsChanged(now, expiresAt time.Time) domain.OrderView {
-	if o.firstHeldAt.IsZero() {
-		o.firstHeldAt = now
-	}
-	o.expiresAt = expiresAt
+// seatsChanged records a seat change the flight has applied (adopt has
+// already taken the countdown from the flight's answer).
+func (o *order) seatsChanged() domain.OrderView {
 	o.status = domain.StatusSeatsHeld
 	o.message = ""
 	o.notify()
@@ -607,7 +604,7 @@ func (o *order) seatsChanged(now, expiresAt time.Time) domain.OrderView {
 // (no answer, or the order's copy was outdated) is settled by asking the
 // flight what it holds, never by writing the old seats back: the order then
 // shows what it really holds, and tells the user whether the change went through.
-func (o *order) changeSeats(ctx workflow.Context, now time.Time, seats []string, expiresAt time.Time) (domain.OrderView, error) {
+func (o *order) changeSeats(ctx workflow.Context, seats []string, expiresAt time.Time) (domain.OrderView, error) {
 	actx := workflow.WithActivityOptions(ctx, holdOptions)
 	var res domain.OrderHolds
 	err := workflow.ExecuteActivity(actx, a.HoldSeats, domain.HoldSeatsRequest{
@@ -633,7 +630,7 @@ func (o *order) changeSeats(ctx workflow.Context, now time.Time, seats []string,
 		o.notify()
 		return domain.OrderView{}, temporal.NewApplicationError(o.seatChangeNotDone(), domain.ErrInvalidState)
 	}
-	return o.seatsChanged(now, expiresAt), nil
+	return o.seatsChanged(), nil
 }
 
 // syncHolds asks the flight what it holds for this order (bounded: the user
@@ -658,7 +655,15 @@ func (o *order) syncHolds(ctx workflow.Context) (domain.OrderHolds, error) {
 	return res, err
 }
 
-// adopt makes the flight's answer the order's copy of its seats.
+// adopt makes the flight's answer the order's copy of its seats, and of how
+// long they are held. The countdown is taken from the flight (its backup
+// expiry minus the same Grace), never from the request the order last sent:
+// after a lost answer, the seats the flight holds may have been set by an
+// earlier request, with an earlier deadline. Likewise the first hold, which
+// the hold limit counts from: before it, the only hold the flight can have
+// applied for this order is the first (anything else is refused as stale,
+// and a repeat changes nothing), and a first hold ends HoldDuration after it
+// was made.
 func (o *order) adopt(res domain.OrderHolds) {
 	o.gen = res.Generation
 	o.holdUncertain = false
@@ -671,6 +676,20 @@ func (o *order) adopt(res domain.OrderHolds) {
 		return
 	}
 	o.legs = []domain.Leg{{FlightID: o.in.Flight.ID, Seats: slices.Clone(seats)}}
+	if len(res.Booked) > 0 || res.HeldUntil.IsZero() {
+		return
+	}
+	expiresAt := res.HeldUntil.Add(-o.grace)
+	if o.firstHeldAt.IsZero() {
+		o.firstHeldAt = expiresAt.Add(-o.in.HoldDuration)
+	}
+	if o.status == domain.StatusCreated {
+		o.status = domain.StatusSeatsHeld // it holds seats, so it counts down
+	}
+	if !expiresAt.Equal(o.expiresAt) {
+		o.expiresAt = expiresAt
+		o.notify() // the main loop's timer follows it
+	}
 }
 
 func (o *order) seatChangeNotDone() string {

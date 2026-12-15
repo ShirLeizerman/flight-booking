@@ -234,6 +234,15 @@ func answerOf(t *testing.T, r *updateResult) domain.OrderHolds {
 	return domain.OrderHolds{}
 }
 
+// utc puts an answer's HeldUntil in UTC without a monotonic reading, so
+// answers compare with require.Equal.
+func utc(h domain.OrderHolds) domain.OrderHolds {
+	if !h.HeldUntil.IsZero() {
+		h.HeldUntil = h.HeldUntil.UTC().Round(0)
+	}
+	return h
+}
+
 func holdAt(order string, deadline time.Time, g int, seats ...string) domain.HoldSeatsRequest {
 	r := hold(order, deadline, seats...)
 	r.ExpectedGeneration = g
@@ -243,16 +252,18 @@ func holdAt(order string, deadline time.Time, g int, seats ...string) domain.Hol
 // Every answer carries the order's seats and a generation that moves on with
 // each change. A change based on an older generation is refused and changes
 // nothing; asking for what the order already holds is accepted whatever its
-// generation (a repeat), and does not move the generation.
+// generation (a repeat), and moves neither the generation nor the deadline.
 func TestFlight_ChangesNameTheGenerationTheyAreBasedOn(t *testing.T) {
 	env := newFlightEnv()
 	var first, second, stale, repeat *updateResult
+	var deadline time.Time
 	env.RegisterDelayedCallback(func() {
 		d := env.Now().Add(time.Hour)
+		deadline = d.UTC()
 		first = sendUpdate(env, UpdateHoldSeats, "h1", holdAt("order-a", d, 0, "1A"))
 		second = sendUpdate(env, UpdateHoldSeats, "h2", holdAt("order-a", d, 1, "2A"))
-		stale = sendUpdate(env, UpdateHoldSeats, "h3", holdAt("order-a", d, 1, "3A"))  // based on the 1A picture
-		repeat = sendUpdate(env, UpdateHoldSeats, "h4", holdAt("order-a", d, 0, "2A")) // an old copy of the 2A change
+		stale = sendUpdate(env, UpdateHoldSeats, "h3", holdAt("order-a", d, 1, "3A"))                 // based on the 1A picture
+		repeat = sendUpdate(env, UpdateHoldSeats, "h4", holdAt("order-a", d.Add(time.Hour), 0, "2A")) // an old copy of the 2A change
 	}, time.Second)
 	env.RegisterDelayedCallback(func() {
 		require.Equal(t, domain.SeatMine, seatStatus(t, env, "order-a", "2A"))
@@ -261,10 +272,10 @@ func TestFlight_ChangesNameTheGenerationTheyAreBasedOn(t *testing.T) {
 	}, time.Minute)
 	env.ExecuteWorkflow(FlightWorkflow, FlightInput{Flight: testFlight})
 
-	require.Equal(t, domain.OrderHolds{Generation: 1, Held: []string{"1A"}}, answerOf(t, first))
-	require.Equal(t, domain.OrderHolds{Generation: 2, Held: []string{"2A"}}, answerOf(t, second))
+	require.Equal(t, domain.OrderHolds{Generation: 1, Held: []string{"1A"}, HeldUntil: deadline}, utc(answerOf(t, first)))
+	require.Equal(t, domain.OrderHolds{Generation: 2, Held: []string{"2A"}, HeldUntil: deadline}, utc(answerOf(t, second)))
 	require.Equal(t, domain.ErrStaleHolds, errType(stale.rejected))
-	require.Equal(t, domain.OrderHolds{Generation: 2, Held: []string{"2A"}}, answerOf(t, repeat))
+	require.Equal(t, domain.OrderHolds{Generation: 2, Held: []string{"2A"}, HeldUntil: deadline}, utc(answerOf(t, repeat)), "the repeat moved nothing")
 }
 
 // SyncHolds answers what the order holds and fences: a change still on its
@@ -273,8 +284,10 @@ func TestFlight_ChangesNameTheGenerationTheyAreBasedOn(t *testing.T) {
 func TestFlight_SyncFencesOffOlderRequests(t *testing.T) {
 	env := newFlightEnv()
 	var sync, late *updateResult
+	var deadline time.Time
 	env.RegisterDelayedCallback(func() {
 		d := env.Now().Add(time.Hour)
+		deadline = d.UTC()
 		sendUpdate(env, UpdateHoldSeats, "h1", holdAt("order-a", d, 0, "1A"))
 		sync = sendUpdate(env, UpdateSyncHolds, "s", domain.ReleaseSeatsRequest{FlightID: testFlight.ID, OrderID: "order-a"})
 		late = sendUpdate(env, UpdateHoldSeats, "h2", holdAt("order-a", d, 1, "2A")) // sent before the sync, arrives after
@@ -282,7 +295,7 @@ func TestFlight_SyncFencesOffOlderRequests(t *testing.T) {
 	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, time.Minute)
 	env.ExecuteWorkflow(FlightWorkflow, FlightInput{Flight: testFlight})
 
-	require.Equal(t, domain.OrderHolds{Generation: 2, Held: []string{"1A"}}, answerOf(t, sync))
+	require.Equal(t, domain.OrderHolds{Generation: 2, Held: []string{"1A"}, HeldUntil: deadline}, utc(answerOf(t, sync)))
 	require.Equal(t, domain.ErrStaleHolds, errType(late.rejected))
 }
 
@@ -359,18 +372,34 @@ func TestFlight_OldGenerationsArePruned(t *testing.T) {
 	require.Contains(t, next.Generations, "order-recent")
 }
 
-// A repeat of the order's current seats can only move the backup expiry
-// forward: an old copy of the request carries an earlier deadline.
-func TestFlight_RepeatNeverShortensTheBackupExpiry(t *testing.T) {
+// A repeat of the order's current seats changes nothing, not even the backup
+// expiry: an old copy carries an earlier deadline, and a later deadline must
+// come from a real change. Every answer reports the deadline that set the
+// seats (HeldUntil), and the seats are freed then.
+func TestFlight_RepeatKeepsTheBackupExpiryAndReportsIt(t *testing.T) {
 	env := newFlightEnv()
 	start := env.Now()
+	set := start.Add(10 * time.Minute)
+	var first, earlier, later *updateResult
 	env.RegisterDelayedCallback(func() {
-		sendUpdate(env, UpdateHoldSeats, "h1", holdAt("order-a", start.Add(10*time.Minute), 0, "1A"))
-		sendUpdate(env, UpdateHoldSeats, "h2", holdAt("order-a", start.Add(2*time.Minute), 0, "1A")) // a late old copy
+		first = sendUpdate(env, UpdateHoldSeats, "h1", holdAt("order-a", set, 0, "1A"))
+		earlier = sendUpdate(env, UpdateHoldSeats, "h2", holdAt("order-a", start.Add(2*time.Minute), 0, "1A")) // a late old copy
+		later = sendUpdate(env, UpdateHoldSeats, "h3", holdAt("order-a", start.Add(30*time.Minute), 1, "1A"))
 	}, time.Second)
 	env.RegisterDelayedCallback(func() {
 		require.Equal(t, domain.SeatMine, seatStatus(t, env, "order-a", "1A"), "still held after the old copy's deadline")
-		env.CancelWorkflow()
 	}, 5*time.Minute)
+	env.RegisterDelayedCallback(func() {
+		require.Equal(t, domain.SeatFree, seatStatus(t, env, "order-a", "1A"), "freed at the deadline that set it")
+		env.CancelWorkflow()
+	}, 11*time.Minute)
 	env.ExecuteWorkflow(FlightWorkflow, FlightInput{Flight: testFlight})
+
+	want := domain.OrderHolds{Generation: 1, Held: []string{"1A"}, HeldUntil: set}
+	for _, r := range []*updateResult{first, earlier, later} {
+		got := answerOf(t, r)
+		require.True(t, got.HeldUntil.Equal(want.HeldUntil), "HeldUntil %s, want %s", got.HeldUntil, want.HeldUntil)
+		got.HeldUntil = want.HeldUntil
+		require.Equal(t, want, got)
+	}
 }

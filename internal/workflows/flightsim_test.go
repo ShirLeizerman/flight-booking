@@ -15,15 +15,17 @@ import (
 )
 
 // flightSim answers the order's seat activities the way the real flight does
-// for one order: it owns what the order holds, counts generations, refuses
-// stale changes and confirms with nothing held, and answers every call with
-// the order's current holds. Its hooks make the network between the order and
+// for one order: it owns what the order holds and until when, counts
+// generations, refuses stale changes and confirms with nothing held, and
+// answers every call with the order's current holds. (It has no backup
+// expiry: the order tests end before it would matter.) Its hooks make the network between the order and
 // the flight misbehave. (TestFlightSim_AgreesWithTheFlight checks it against
 // the real FlightWorkflow.)
 type flightSim struct {
 	mu     sync.Mutex
 	gen    int
 	held   []string
+	until  time.Time // the backup expiry of held: the Deadline that set them
 	booked []string
 
 	// loseReply: the flight applies this hold, but the answer never arrives.
@@ -39,7 +41,11 @@ type flightSim struct {
 }
 
 func (f *flightSim) answer() domain.OrderHolds {
-	return domain.OrderHolds{Generation: f.gen, Held: slices.Clone(f.held), Booked: slices.Clone(f.booked)}
+	a := domain.OrderHolds{Generation: f.gen, Held: slices.Clone(f.held), Booked: slices.Clone(f.booked)}
+	if len(f.held) > 0 {
+		a.HeldUntil = f.until
+	}
+	return a
 }
 
 func (f *flightSim) hold(_ context.Context, r domain.HoldSeatsRequest) (domain.OrderHolds, error) {
@@ -54,9 +60,9 @@ func (f *flightSim) hold(_ context.Context, r domain.HoldSeatsRequest) (domain.O
 		if r.ExpectedGeneration != f.gen {
 			return domain.OrderHolds{}, temporal.NewNonRetryableApplicationError("stale", domain.ErrStaleHolds, nil)
 		}
-		f.held = seats
+		f.held, f.until = seats, r.Deadline
 		f.gen++
-	}
+	} // a repeat changes nothing, not even the deadline
 	if f.loseReply != nil && f.loseReply(r) {
 		return domain.OrderHolds{}, errNoAnswer
 	}
@@ -117,7 +123,10 @@ func bookedAnswer(gen int, booked ...string) domain.OrderHolds {
 // refusal) at every step. The order tests rely on flightSim behaving like the
 // flight, so a change to one that is not made to the other fails here.
 func TestFlightSim_AgreesWithTheFlight(t *testing.T) {
-	d := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC) // far ahead: no backup expiry during the script
+	// Far ahead (no backup expiry during the script), and different for every
+	// hold, so the answers show which request set the seats.
+	d := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(h int) time.Time { return d.Add(time.Duration(h) * time.Hour) }
 	const order = "order-a"
 	release := domain.ReleaseSeatsRequest{FlightID: testFlight.ID, OrderID: order}
 	type step struct {
@@ -126,17 +135,17 @@ func TestFlightSim_AgreesWithTheFlight(t *testing.T) {
 		arg    any
 	}
 	script := []step{
-		{"first hold", UpdateHoldSeats, holdAt(order, d, 0, "1A")},
-		{"change", UpdateHoldSeats, holdAt(order, d, 1, "2A")},
-		{"stale change", UpdateHoldSeats, holdAt(order, d, 1, "3A")},
-		{"old copy of the current seats", UpdateHoldSeats, holdAt(order, d, 0, "2A")},
+		{"first hold", UpdateHoldSeats, holdAt(order, at(0), 0, "1A")},
+		{"change", UpdateHoldSeats, holdAt(order, at(1), 1, "2A")},
+		{"stale change", UpdateHoldSeats, holdAt(order, at(2), 1, "3A")},
+		{"old copy of the current seats, later deadline", UpdateHoldSeats, holdAt(order, at(3), 0, "2A")},
 		{"sync", UpdateSyncHolds, release},
 		{"stale confirm", UpdateConfirmSeats, confirmAt(order, 2)},
 		{"confirm", UpdateConfirmSeats, confirmAt(order, 3)},
 		{"confirm retried", UpdateConfirmSeats, confirmAt(order, 3)},
 		{"cancel booking", UpdateCancelBooking, release},
 		{"confirm with nothing held", UpdateConfirmSeats, confirmAt(order, 5)},
-		{"hold again", UpdateHoldSeats, holdAt(order, d, 5, "1B")},
+		{"hold again", UpdateHoldSeats, holdAt(order, at(4), 5, "1B")},
 		{"release", UpdateReleaseSeats, release},
 	}
 	type outcome struct {

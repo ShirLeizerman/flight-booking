@@ -187,20 +187,16 @@ func (s *flightState) validateHold(ctx workflow.Context, req domain.HoldSeatsReq
 func (s *flightState) holdSeats(ctx workflow.Context, req domain.HoldSeatsRequest) (domain.OrderHolds, error) {
 	seats, _ := domain.NormalizeSeats(s.in.Flight, req.Seats) // already validated
 	if slices.Equal(s.heldBy(req.OrderID), seats) {
-		// Nothing changes but the backup expiry, and only forward: a repeat
-		// may be an old copy carrying an earlier deadline.
-		for _, seat := range seats {
-			if req.Deadline.After(s.holds[seat].Deadline) {
-				s.holds[seat] = SeatHold{OrderID: req.OrderID, Deadline: req.Deadline}
-			}
-		}
-	} else {
-		s.dropHolds(req.OrderID)
-		for _, seat := range seats {
-			s.holds[seat] = SeatHold{OrderID: req.OrderID, Deadline: req.Deadline}
-		}
-		s.bump(ctx, req.OrderID)
+		// A repeat changes nothing, not even the deadline: the deadline belongs
+		// to the request that set these seats, and the answer reports it
+		// (HeldUntil), so the order counts down to what the flight really holds.
+		return s.holdsOf(req.OrderID), nil
 	}
+	s.dropHolds(req.OrderID)
+	for _, seat := range seats {
+		s.holds[seat] = SeatHold{OrderID: req.OrderID, Deadline: req.Deadline}
+	}
+	s.bump(ctx, req.OrderID)
 	s.version++
 	return s.holdsOf(req.OrderID), nil
 }
@@ -342,7 +338,13 @@ func (s *flightState) bookedBy(orderID string) []string {
 }
 
 func (s *flightState) holdsOf(orderID string) domain.OrderHolds {
-	return domain.OrderHolds{Generation: s.gens[orderID].Gen, Held: s.heldBy(orderID), Booked: s.bookedBy(orderID)}
+	h := domain.OrderHolds{Generation: s.gens[orderID].Gen, Held: s.heldBy(orderID), Booked: s.bookedBy(orderID)}
+	for _, seat := range h.Held { // all set by one request; the earliest, to be safe
+		if d := s.holds[seat].Deadline; h.HeldUntil.IsZero() || d.Before(h.HeldUntil) {
+			h.HeldUntil = d
+		}
+	}
+	return h
 }
 
 func (s *flightState) bump(ctx workflow.Context, orderID string) {

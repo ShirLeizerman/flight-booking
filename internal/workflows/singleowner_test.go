@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/testsuite"
 
+	"flightbooking/internal/config"
 	"flightbooking/internal/domain"
 )
 
@@ -237,4 +238,70 @@ func TestSingleOwner_SameSeatsWhileUnsureAskTheFlightButKeepTheDeadline(t *testi
 	require.True(t, first.value.(domain.OrderView).ExpiresAt.Equal(*same.value.(domain.OrderView).ExpiresAt), "no new countdown")
 	require.Len(t, sim.holds, 2, "the flight was asked again about 1A")
 	require.True(t, sim.holds[1].Deadline.Equal(sim.holds[0].Deadline), "with the same backup expiry")
+}
+
+// The order counts down to what the flight really holds. At 1 min the change
+// to 2A is applied but its answer is lost, and asking the flight fails too. At
+// 5 min the user asks for 2A again; that request never arrives, but asking the
+// flight now works: it holds 2A, as requested. The hold is the one made at
+// 1 min, so the countdown must end at 16 min (as the flight's backup expiry
+// does), not at 20 min as the 5-min request would have set.
+func TestSingleOwner_CountdownComesFromTheFlightNotTheLastRequest(t *testing.T) {
+	env := newOrderEnv()
+	sim := &flightSim{loseReply: holdOf("2A"), syncDown: true}
+	orderWithSim(env, sim)
+	start := env.Now()
+	var lost, again *updateResult
+	env.RegisterDelayedCallback(func() { sendUpdate(env, UpdateSeats, "s1", seatsReq("1A")) }, time.Second)
+	env.RegisterDelayedCallback(func() { lost = sendUpdate(env, UpdateSeats, "s2", seatsReq("2A")) }, time.Minute)
+	env.RegisterDelayedCallback(func() {
+		sim.mu.Lock()
+		sim.neverArrives, sim.syncDown = holdOf("2A"), false
+		sim.mu.Unlock()
+	}, 3*time.Minute)
+	env.RegisterDelayedCallback(func() { again = sendUpdate(env, UpdateSeats, "s3", seatsReq("2A")) }, 5*time.Minute)
+	heldUntil := start.Add(time.Minute + hold15)
+	env.RegisterDelayedCallback(func() {
+		require.Equal(t, domain.StatusSeatsHeld, orderStatus(t, env).Status)
+	}, time.Minute+hold15-time.Second)
+	env.ExecuteWorkflow(OrderWorkflow, orderInput())
+
+	require.Error(t, lost.err, "the 1-min change could not be confirmed")
+	require.NoError(t, again.err)
+	v := again.value.(domain.OrderView)
+	require.Equal(t, []string{"2A"}, v.Legs[0].Seats)
+	require.True(t, heldUntil.Equal(*v.ExpiresAt), "countdown ends %s, want %s (the flight's hold)", v.ExpiresAt, heldUntil)
+	require.True(t, sim.until.Equal(heldUntil.Add(config.PaymentGrace(config.DefaultPaymentPolicy()))), "the flight's backup expiry is that + grace")
+
+	final := finalOrder(t, env)
+	require.Equal(t, domain.StatusExpired, final.Status, "released with the flight's hold, at 16 min")
+	require.Equal(t, 1, sim.releases)
+}
+
+// The same for a first hold: its answer is lost and asking fails; the retry 4
+// minutes later never arrives, asking works. The order holds seats from the
+// first request: the countdown and the 1-hour limit both count from then.
+func TestSingleOwner_FirstHoldTimeComesFromTheFlight(t *testing.T) {
+	env := newOrderEnv()
+	sim := &flightSim{loseReply: holdOf("1A"), syncDown: true}
+	orderWithSim(env, sim)
+	start := env.Now()
+	var lost, again *updateResult
+	env.RegisterDelayedCallback(func() { lost = sendUpdate(env, UpdateSeats, "s1", seatsReq("1A")) }, time.Second)
+	env.RegisterDelayedCallback(func() {
+		sim.mu.Lock()
+		sim.neverArrives, sim.syncDown = holdOf("1A"), false
+		sim.mu.Unlock()
+	}, 3*time.Minute)
+	env.RegisterDelayedCallback(func() { again = sendUpdate(env, UpdateSeats, "s2", seatsReq("1A")) }, 4*time.Minute)
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, 6*time.Minute)
+	env.ExecuteWorkflow(OrderWorkflow, orderInput())
+
+	require.Error(t, lost.err)
+	require.NoError(t, again.err)
+	v := again.value.(domain.OrderView)
+	firstHold := start.Add(time.Second)
+	require.Equal(t, domain.StatusSeatsHeld, v.Status)
+	require.True(t, firstHold.Add(hold15).Equal(*v.ExpiresAt), "countdown ends %s, want %s", v.ExpiresAt, firstHold.Add(hold15))
+	require.True(t, firstHold.Add(DefaultMaxHoldDuration).Equal(*v.HoldLimitAt), "hold limit %s, want %s", v.HoldLimitAt, firstHold.Add(DefaultMaxHoldDuration))
 }

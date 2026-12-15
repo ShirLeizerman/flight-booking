@@ -171,6 +171,11 @@ type OrderHolds struct {
 	Generation int      `json:"generation"`
 	Held       []string `json:"held,omitempty"`
 	Booked     []string `json:"booked,omitempty"`
+	// HeldUntil is when the flight's backup expiry frees the Held seats (the
+	// Deadline of the request that set them); zero when nothing is held. The
+	// order takes its countdown from it, so the two never disagree, even when
+	// the request that set the seats was not the one the order last sent.
+	HeldUntil time.Time `json:"heldUntil,omitempty"`
 }
 
 type ValidatePaymentRequest struct {
