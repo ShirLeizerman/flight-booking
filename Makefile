@@ -20,7 +20,8 @@ SECRET_FILE := .secrets/api-hmac.key
 
 temporal: ## Temporal dev server, persisted to disk (survives restarts); listens on localhost only
 	@mkdir -p .temporal
-	temporal server start-dev --db-filename .temporal/temporal.db --ui-port 8233
+	temporal server start-dev --db-filename .temporal/temporal.db --ui-port 8233 \
+		--search-attribute OrderCleanupPending=Bool
 
 keys: $(KEY_FILE) $(SECRET_FILE) ## Create the local secrets (once)
 

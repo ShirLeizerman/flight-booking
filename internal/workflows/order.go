@@ -93,6 +93,11 @@ type order struct {
 	// whatever the flight holds for this order, and a payment first asks the
 	// flight again.
 	holdUncertain bool
+	// cleanupPending is the flight cleanup (ReleaseSeats or CancelBooking)
+	// that failed for good (a non-retryable error: a bug or a bad deploy, not
+	// an outage, which is retried). The order still ends as it would, says
+	// the seats WILL be released, and keeps retrying before it completes.
+	cleanupPending string
 
 	// rev is the revision of what the user sees (domain.OrderView.Revision);
 	// published is the view it belongs to (without Revision).
@@ -170,7 +175,11 @@ func OrderWorkflow(ctx workflow.Context, in OrderInput) (domain.OrderView, error
 	// Do not finish while an update handler is still answering a caller.
 	// Disconnected: after an operator cancel, ctx is cancelled and Await on it
 	// would return at once, cutting off a user's running CancelOrder.
+	// The user already has the order's final state; the workflow stays open
+	// until the flight has really let go of its seats (finishCleanup), and
+	// answers a repeated CancelOrder meanwhile.
 	dctx, _ := workflow.NewDisconnectedContext(ctx)
+	o.finishCleanup(dctx)
 	_ = workflow.Await(dctx, func() bool { return workflow.AllHandlersFinished(dctx) })
 	logger.Info("order finished", "orderId", in.OrderID, "status", o.status)
 	return o.view(), nil
@@ -858,15 +867,85 @@ func (o *order) releaseSeats(ctx workflow.Context) {
 	if len(o.legs) == 0 && !o.holdUncertain {
 		return
 	}
-	dctx, _ := workflow.NewDisconnectedContext(ctx)
-	actx := workflow.WithActivityOptions(dctx, foreverOptions(5*time.Second))
-	_ = workflow.ExecuteActivity(actx, a.ReleaseSeats, domain.ReleaseSeatsRequest{FlightID: o.in.Flight.ID, OrderID: o.in.OrderID}).Get(actx, nil)
+	o.cleanup(ctx, cleanupRelease)
 }
 
 func (o *order) cancelBookingActivity(ctx workflow.Context) {
+	o.cleanup(ctx, cleanupCancelBooking)
+}
+
+// The flight cleanups, by activity name. CancelBooking also drops holds, so it
+// covers a pending ReleaseSeats.
+const (
+	cleanupRelease       = "ReleaseSeats"
+	cleanupCancelBooking = "CancelBooking"
+)
+
+// CleanupPendingKey marks orders whose flight cleanup failed for good and is
+// being retried, so operators can find them (OrderCleanupPending = true). It
+// must be registered on the Temporal server (the worker checks at startup).
+var CleanupPendingKey = temporal.NewSearchAttributeKeyBool("OrderCleanupPending")
+
+// cleanup asks the flight to release (or cancel) everything of this order. An
+// outage is retried until it works (foreverOptions). A non-retryable error
+// (the flight refused the request: a bug or a deploy mismatch, which retrying
+// at once will not fix) is not ignored: it is logged, the order is marked, and
+// finishCleanup retries it before the order completes.
+func (o *order) cleanup(ctx workflow.Context, name string) {
+	err := o.runCleanup(ctx, name)
+	if err == nil {
+		return
+	}
+	if o.cleanupPending != cleanupCancelBooking {
+		o.cleanupPending = name
+	}
+	workflow.GetLogger(ctx).Error("flight cleanup failed; seats may still be held or booked, will retry",
+		"orderId", o.in.OrderID, "flightId", o.in.Flight.ID, "activity", name, "error", err)
+	o.markCleanupPending(ctx, true)
+}
+
+func (o *order) runCleanup(ctx workflow.Context, name string) error {
 	dctx, _ := workflow.NewDisconnectedContext(ctx)
 	actx := workflow.WithActivityOptions(dctx, foreverOptions(5*time.Second))
-	_ = workflow.ExecuteActivity(actx, a.CancelBooking, domain.ReleaseSeatsRequest{FlightID: o.in.Flight.ID, OrderID: o.in.OrderID}).Get(actx, nil)
+	req := domain.ReleaseSeatsRequest{FlightID: o.in.Flight.ID, OrderID: o.in.OrderID}
+	if name == cleanupCancelBooking {
+		return workflow.ExecuteActivity(actx, a.CancelBooking, req).Get(actx, nil)
+	}
+	return workflow.ExecuteActivity(actx, a.ReleaseSeats, req).Get(actx, nil)
+}
+
+func (o *order) markCleanupPending(ctx workflow.Context, pending bool) {
+	if err := workflow.UpsertTypedSearchAttributes(ctx, CleanupPendingKey.ValueSet(pending)); err != nil {
+		workflow.GetLogger(ctx).Error("could not mark the order's cleanup state", "orderId", o.in.OrderID, "error", err)
+	}
+}
+
+// Retry delays for a cleanup that failed for good: from 5 minutes, doubling,
+// up to an hour, so an order stuck for days adds little history.
+const (
+	cleanupRetryFirst = 5 * time.Minute
+	cleanupRetryMax   = time.Hour
+)
+
+// finishCleanup runs after the order has ended: it retries a failed cleanup
+// until the flight accepts it (typically once a fix is deployed). Seats that
+// were only held are also freed by the flight's backup expiry meanwhile;
+// booked seats have none, so this is what frees them.
+func (o *order) finishCleanup(ctx workflow.Context) {
+	delay := cleanupRetryFirst
+	for o.cleanupPending != "" {
+		_ = workflow.Sleep(ctx, delay)
+		name := o.cleanupPending
+		if err := o.runCleanup(ctx, name); err != nil {
+			workflow.GetLogger(ctx).Error("flight cleanup still failing", "orderId", o.in.OrderID,
+				"flightId", o.in.Flight.ID, "activity", name, "error", err, "nextTryIn", min(2*delay, cleanupRetryMax))
+			delay = min(2*delay, cleanupRetryMax)
+			continue
+		}
+		workflow.GetLogger(ctx).Info("flight cleanup done after earlier failures", "orderId", o.in.OrderID, "activity", name)
+		o.cleanupPending = ""
+		o.markCleanupPending(ctx, false)
+	}
 }
 
 // cancelEverything removes holds AND any booking of this order, then expires it.
@@ -1064,6 +1143,11 @@ func (o *order) snapshot() domain.OrderView {
 		Legs:       o.legs,
 		TotalCents: o.total(),
 		Message:    o.message,
+	}
+	if o.cleanupPending != "" {
+		// Every message about the cleanup says the seats "were released";
+		// until the flight has done it, they will be.
+		v.Message = strings.ReplaceAll(v.Message, "were released", "will be released")
 	}
 	if v.Legs == nil {
 		v.Legs = []domain.Leg{}
