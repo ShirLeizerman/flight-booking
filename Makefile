@@ -3,7 +3,7 @@
 # then open http://localhost:5173 (Temporal UI: http://localhost:8233)
 # `make help` lists every target.
 
-.PHONY: help temporal keys worker server web build serve test test-go test-web test-integration audit chaos demo-short clean
+.PHONY: help temporal keys worker server ops web build serve test test-go test-web test-integration audit chaos demo-short clean
 .DEFAULT_GOAL := help
 
 # Pinned so `make audit` is reproducible (bump deliberately).
@@ -41,6 +41,9 @@ worker: $(KEY_FILE) ## Runs the workflows and activities (creates only the encry
 server: keys ## REST API on http://127.0.0.1:8080
 	go run ./cmd/server
 
+ops: $(KEY_FILE) ## Operator tool: make ops ARGS=pending, or ARGS='settle-refund -order ID -by NAME -reference REF'
+	go run ./cmd/ops $(ARGS)
+
 # npm ci only when package-lock.json is newer than the installed modules.
 web/node_modules/.package-lock.json: web/package-lock.json
 	cd web && npm ci
@@ -51,6 +54,7 @@ web: web/node_modules/.package-lock.json ## React dev server on :5173 (proxies /
 build: web/node_modules/.package-lock.json ## Build both Go binaries and the web app
 	go build -o bin/server ./cmd/server
 	go build -o bin/worker ./cmd/worker
+	go build -o bin/ops ./cmd/ops
 	cd web && npm run build
 
 serve: build keys ## One port: API + built web app on http://127.0.0.1:8080

@@ -148,6 +148,14 @@ type HoldSeatsRequest struct {
 	ExpectedGeneration int `json:"expectedGeneration"`
 }
 
+// SettleRefundRequest is an operator's statement that an order's pending
+// refund was made by hand (in the provider's dashboard): the order stops
+// retrying it. Only reachable through Temporal (cmd/ops), never the REST API.
+type SettleRefundRequest struct {
+	By        string `json:"by"`        // who settled it
+	Reference string `json:"reference"` // the provider's refund ID or a ticket
+}
+
 type ReleaseSeatsRequest struct {
 	FlightID string `json:"flightId"`
 	OrderID  string `json:"orderId"`

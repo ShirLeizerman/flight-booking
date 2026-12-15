@@ -31,6 +31,30 @@ recovery (stop `make worker` first); `make audit` scans dependencies for known v
 4. To see a hold expire without waiting 15 minutes: `HOLD_DURATION=2m make server` (or `make demo-short`).
 5. Watch the workflows in the Temporal UI (payloads show as encrypted, see [security](docs/SECURITY.md)).
 
+## Operations
+
+Some failures cannot be finished on the spot. The order then ends anyway, tells the user what is still to happen
+("the seats **will be** released", "the amount **will be** refunded"), and keeps retrying in the background until it
+is done. Such orders carry a Temporal search attribute, so operators can find them:
+
+| Attribute | Set when | Cleared when |
+|---|---|---|
+| `OrderRefundPending` | The payment provider did not confirm a refund within 20 s, or refused it | The provider confirms it, or an operator settles it by hand |
+| `OrderCleanupPending` | The flight did not release or cancel the order's seats within 20 s (an outage, or a flight stuck on a bug), or refused to | The flight does it (for example, once a fix is deployed) |
+
+```bash
+make ops ARGS=pending       # list orders still retrying a refund or a seat cleanup
+# The provider keeps refusing a refund: refund it by hand in its dashboard, then record it.
+# The order stops retrying and tells the customer the charge was refunded.
+make ops ARGS='settle-refund -order <order ID> -by "<your name>" -reference <refund ID or ticket>'
+```
+
+In the Temporal UI, filter with `OrderRefundPending = true` or `OrderCleanupPending = true`. Many marked orders on
+one flight point at that flight. `cmd/ops` uses Temporal directly with the payload encryption key, so it needs both;
+the REST API cannot settle anything. The order refuses a settlement unless a refund is pending, and records who
+settled it and the reference in its (encrypted) history. Both attributes are registered by `make temporal` on a new
+database; on an existing one the worker refuses to start and prints the one command that registers them.
+
 ## Architecture
 
 ```
@@ -107,11 +131,11 @@ errors, `429` and `503` with the same key, honouring `Retry-After`.
 
 ## Tests
 
-`make test` runs `gofmt`, `go vet`, 139 Go tests with the race detector, and the web unit tests, type check and build.
+`make test` runs `gofmt`, `go vet`, 142 Go tests with the race detector, and the web unit tests, type check and build.
 
 | Where | What it proves |
 |---|---|
-| `internal/workflows` (Temporal test env, time-skipping) | The booking rules end to end: countdown and its refresh cap, retries and Pay-click limit, hold expiring mid-payment, cancel, two orders racing for one seat, flight backup expiry and ContinueAsNew. `grace_test.go`: what happens when a payment is cut off at `expiresAt + Grace` (cancel sent to the running attempt, not waited for; `CancelBooking` waited for; a charge never cut off). `charge_test.go`: unknown charge outcome → retry with the same key → refund by key → release; lost reply recovered by the key; slow-provider notice. `revision_test.go`: along a whole booking the view's revision never goes down, goes up with every visible change (including the slow-charge notice set by the payment goroutine) and stays put otherwise; a repeated update is answered with its older revision. `singleowner_test.go`: a seat change whose answer is lost is settled by asking the flight (change done, or old seats kept and the user told so); if the flight cannot be asked, the order checks before taking a payment, and releases on every way it ends; the order books by generation and charges for what the flight booked; a stale confirm books and charges nothing; sending the seats already held starts no new countdown (and, if the order is unsure of its seats, asks the flight but keeps the deadline); after lost answers, the countdown and the first-hold time come from the flight's hold, not from the last request sent. `flight_test.go` also covers generations, `SyncHolds` fencing, pruning at ContinueAsNew. `flightsim_test.go`: the flight stand-in used by the order tests is checked against the real `FlightWorkflow`, step by step. `consistency_test.go`: an operator cancel waits for running handlers, and one that arrives while a seat change or a Pay click is still asking the flight waits for it and then releases what the flight holds; grace is frozen per order. `cleanup_test.go`: a release or cancel the flight refuses for good, or a flight stuck for hours, never holds the user or the order: the cancel answers within 20 s, the order says the seats will be released, marks itself for operators and retries until the flight does it, even for booked seats; a short blip is simply waited out. `refund_test.go`: a refund the provider does not answer or refuses never keeps the order in `PAYING` and is never claimed before it happens ("will be refunded"); it is retried until confirmed. |
+| `internal/workflows` (Temporal test env, time-skipping) | The booking rules end to end: countdown and its refresh cap, retries and Pay-click limit, hold expiring mid-payment, cancel, two orders racing for one seat, flight backup expiry and ContinueAsNew. `grace_test.go`: what happens when a payment is cut off at `expiresAt + Grace` (cancel sent to the running attempt, not waited for; `CancelBooking` waited for; a charge never cut off). `charge_test.go`: unknown charge outcome → retry with the same key → refund by key → release; lost reply recovered by the key; slow-provider notice. `revision_test.go`: along a whole booking the view's revision never goes down, goes up with every visible change (including the slow-charge notice set by the payment goroutine) and stays put otherwise; a repeated update is answered with its older revision. `singleowner_test.go`: a seat change whose answer is lost is settled by asking the flight (change done, or old seats kept and the user told so); if the flight cannot be asked, the order checks before taking a payment, and releases on every way it ends; the order books by generation and charges for what the flight booked; a stale confirm books and charges nothing; sending the seats already held starts no new countdown (and, if the order is unsure of its seats, asks the flight but keeps the deadline); after lost answers, the countdown and the first-hold time come from the flight's hold, not from the last request sent. `flight_test.go` also covers generations, `SyncHolds` fencing, pruning at ContinueAsNew. `flightsim_test.go`: the flight stand-in used by the order tests is checked against the real `FlightWorkflow`, step by step. `consistency_test.go`: an operator cancel waits for running handlers, and one that arrives while a seat change or a Pay click is still asking the flight waits for it and then releases what the flight holds; grace is frozen per order. `cleanup_test.go`: a release or cancel the flight refuses for good, or a flight stuck for hours, never holds the user or the order: the cancel answers within 20 s, the order says the seats will be released, marks itself for operators and retries until the flight does it, even for booked seats; a short blip is simply waited out. `refund_test.go`: a refund the provider does not answer or refuses never keeps the order in `PAYING` and is never claimed before it happens ("will be refunded"); it is retried until confirmed, or until an operator settles it by hand (only with a pending refund, a name and a reference). |
 | `internal/workflows/replay_test.go` | **Upgrade safety tool**: replays exported histories through the current code (`REPLAY_HISTORY_DIR`), so a change that would break running workflows is caught before a deploy. Skipped without histories: nothing is deployed yet, so the code carries no `workflow.GetVersion` branches; the first change after a real deploy would need them, checked with this test. |
 | `internal/activities` | 200 000 simulated payments fail 15 % (±0.4 %); heartbeats stop a cancelled attempt in 1.2 s; flight rejections become non-retryable with their type, infrastructure errors stay retryable; the fake provider's idempotency. |
 | `internal/api` | Access tokens on every order route; Update IDs bound to operation and body; JSON-only, size limit; rate limits (per client, per IPv6 /48, bounded memory, idle clients forgotten); `X-Forwarded-For` only from trusted proxies; error → HTTP mapping; the Temporal backend against a mocked client (idempotent create, closed vs missing order, idempotent cancel, a closed flight stops startup). |

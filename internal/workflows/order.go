@@ -22,6 +22,9 @@ const (
 	SubmitPayment  = "SubmitPayment"
 	CancelOrder    = "CancelOrder"
 	QueryGetStatus = "GetStatus"
+	// SettleRefund is for operators only (cmd/ops settle-refund): the REST
+	// API never sends it.
+	SettleRefund = "SettleRefundManually"
 )
 
 // OrderInput starts an OrderWorkflow. Every tunable is part of the input, so
@@ -109,6 +112,9 @@ type order struct {
 	// like cleanupRefused.
 	refundPending bool
 	refundRefused bool
+	// refundSettled: an operator made the pending refund by hand
+	// (SettleRefund); the order stops retrying it.
+	refundSettled *domain.SettleRefundRequest
 
 	// rev is the revision of what the user sees (domain.OrderView.Revision);
 	// published is the view it belongs to (without Revision).
@@ -440,9 +446,11 @@ func (o *order) refund(dctx workflow.Context) {
 	o.markPending(dctx, RefundPendingKey, true)
 }
 
+// runRefund runs on the ctx it is given: refund passes a disconnected one
+// (a payment cycle being cut off must not stop it), finishRefund one it
+// cancels when an operator settles the refund by hand.
 func (o *order) runRefund(ctx workflow.Context, opts workflow.ActivityOptions) error {
-	dctx, _ := workflow.NewDisconnectedContext(ctx)
-	actx := workflow.WithActivityOptions(dctx, opts)
+	actx := workflow.WithActivityOptions(ctx, opts)
 	return workflow.ExecuteActivity(actx, a.RefundPayment, o.chargeRequest()).Get(actx, nil)
 }
 
@@ -584,7 +592,35 @@ func (o *order) register(ctx workflow.Context) error {
 		workflow.UpdateHandlerOptions{Validator: o.validateCancelOrder}); err != nil {
 		return err
 	}
+	if err := workflow.SetUpdateHandlerWithOptions(ctx, SettleRefund, o.handleSettleRefund,
+		workflow.UpdateHandlerOptions{Validator: o.validateSettleRefund}); err != nil {
+		return err
+	}
 	return workflow.SetQueryHandler(ctx, QueryGetStatus, func() (domain.OrderView, error) { return o.queryView(), nil })
+}
+
+// validateSettleRefund accepts a manual settlement only while a refund is
+// pending (not yet confirmed by the provider), from a named operator with a
+// reference to the refund made, so the history records who settled what.
+func (o *order) validateSettleRefund(_ workflow.Context, req domain.SettleRefundRequest) error {
+	if !o.refundPending || o.refundSettled != nil {
+		return temporal.NewApplicationError("this order has no pending refund", domain.ErrInvalidState)
+	}
+	for _, f := range []struct{ name, v string }{{"by", req.By}, {"reference", req.Reference}} {
+		if v := strings.TrimSpace(f.v); v == "" || len(v) > 200 {
+			return invalid(f.name + " is required (at most 200 characters)")
+		}
+	}
+	return nil
+}
+
+// handleSettleRefund records the settlement; finishRefund then stops retrying.
+func (o *order) handleSettleRefund(ctx workflow.Context, req domain.SettleRefundRequest) (domain.OrderView, error) {
+	req.By, req.Reference = strings.TrimSpace(req.By), strings.TrimSpace(req.Reference)
+	o.refundSettled = &req
+	workflow.GetLogger(ctx).Warn("refund settled manually by an operator", "orderId", o.in.OrderID,
+		"by", req.By, "reference", req.Reference)
+	return o.view(), nil
 }
 
 func (o *order) validateUpdateSeats(ctx workflow.Context, req domain.UpdateSeatsRequest) error {
@@ -991,17 +1027,24 @@ func (o *order) markPending(ctx workflow.Context, key temporal.SearchAttributeKe
 // retryUntilDone retries work that did not get done while the order was
 // ending, until it is done. Each try retries an unanswered call for as long as
 // it takes (foreverOptions, no history growth); a refusal ends a try, and the
-// next one waits (cleanupRetryFirst, doubling up to cleanupRetryMax).
+// next one waits (cleanupRetryFirst, doubling up to cleanupRetryMax). It
+// stops early, without the work done, if ctx is cancelled.
 func (o *order) retryUntilDone(ctx workflow.Context, what string, refused bool, try func(workflow.ActivityOptions) error) {
 	delay := cleanupRetryFirst
-	for {
+	for ctx.Err() == nil {
 		if refused {
 			_ = workflow.Sleep(ctx, delay)
 			delay = min(2*delay, cleanupRetryMax)
+			if ctx.Err() != nil {
+				return
+			}
 		}
 		err := try(foreverOptions(5 * time.Second))
 		if err == nil {
 			workflow.GetLogger(ctx).Info(what+" done after earlier failures", "orderId", o.in.OrderID)
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		// Normally a refusal (foreverOptions retries silence without limit);
@@ -1013,12 +1056,22 @@ func (o *order) retryUntilDone(ctx workflow.Context, what string, refused bool, 
 }
 
 // finishRefund runs after the order has ended (before finishCleanup: money
-// first): it retries an unconfirmed refund until the provider confirms it.
+// first): it retries an unconfirmed refund until the provider confirms it, or
+// until an operator settles it by hand (SettleRefund), which cancels the
+// retries.
 func (o *order) finishRefund(ctx workflow.Context) {
 	if !o.refundPending {
 		return
 	}
-	o.retryUntilDone(ctx, "refund", o.refundRefused, func(opts workflow.ActivityOptions) error { return o.runRefund(ctx, opts) })
+	rctx, stop := workflow.WithCancel(ctx)
+	done := false
+	workflow.Go(rctx, func(gctx workflow.Context) {
+		o.retryUntilDone(gctx, "refund", o.refundRefused, func(opts workflow.ActivityOptions) error { return o.runRefund(gctx, opts) })
+		done = true
+	})
+	_ = workflow.Await(ctx, func() bool { return done || o.refundSettled != nil })
+	stop()
+	_ = workflow.Await(ctx, func() bool { return done }) // let the retry loop see the cancel and end
 	o.refundPending = false
 	o.markPending(ctx, RefundPendingKey, false)
 }
@@ -1254,8 +1307,9 @@ func (o *order) snapshot() domain.OrderView {
 		// until the flight has done it, they will be.
 		v.Message = strings.ReplaceAll(v.Message, "were released", "will be released")
 	}
-	if o.refundPending {
-		// Likewise "was/has been refunded", until the provider confirms it.
+	if o.refundPending && o.refundSettled == nil {
+		// Likewise "was/has been refunded", until the provider (or an operator
+		// who made it by hand) confirms it.
 		v.Message = strings.NewReplacer("was refunded", "will be refunded", "has been refunded", "will be refunded").Replace(v.Message)
 	}
 	if v.Legs == nil {
